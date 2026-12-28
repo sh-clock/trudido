@@ -122,6 +122,12 @@ dependencies:
   # Cryptographic hashing for secure password storage
   crypto: ^3.0.3
 
+  # Clock sync (protocol v5): crypto, REST and WebSocket transport
+  cryptography: ^2.7.0
+  hashlib: ^4.0.0
+  http: ^1.2.0
+  web_socket_channel: ^3.0.0
+
   # Calendar integration (for DAVx5/Android Calendar sync)
   # Using device_calendar_plus - modern replacement with built-in ProGuard rules
   device_calendar_plus: ^0.3.3

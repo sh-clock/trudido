@@ -20,11 +20,13 @@ import 'notification_action_sync.dart';
 import 'widget_service.dart';
 import '../providers/app_providers.dart';
 import '../controllers/task_controller.dart';
+import '../sync/sync_service.dart';
 
 /// Observes app lifecycle to trigger native pending action sync when the app
 /// returns to foreground (resumed). Ensures no persisted native action is lost.
 class LifecycleSyncObserver with WidgetsBindingObserver {
   final Ref ref;
+  ProviderSubscription? _syncSub;
   LifecycleSyncObserver(this.ref);
 
   void start() {
@@ -35,9 +37,18 @@ class LifecycleSyncObserver with WidgetsBindingObserver {
     WidgetService.instance.onToggleTasks.listen((ids) {
       _processToggleIds(ids);
     });
+
+    // Clock sync (optional, off by default): pull on start, push on change.
+    ClockSyncService.instance.maybeAutoSync(ClockSyncRefs.fromRef(ref));
+    _syncSub = ref.listen(tasksProvider, (previous, next) {
+      ClockSyncService.instance.onLocalTasksChanged(
+        ClockSyncRefs.fromRef(ref),
+      );
+    });
   }
 
   void dispose() {
+    _syncSub?.close();
     WidgetsBinding.instance.removeObserver(this);
   }
 
@@ -80,6 +91,7 @@ class LifecycleSyncObserver with WidgetsBindingObserver {
       NotificationActionSync.instance.syncPending(ref);
       _processPendingWidgetToggles();
       _updateWidgetData();
+      ClockSyncService.instance.maybeAutoSync(ClockSyncRefs.fromRef(ref));
     }
   }
 }

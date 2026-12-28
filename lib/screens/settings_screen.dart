@@ -25,6 +25,7 @@ import 'about_screen.dart';
 import 'personalization_screen.dart';
 import 'comprehensive_notification_settings.dart';
 import 'app_lock_settings_page.dart';
+import 'clock_sync_settings_screen.dart';
 import 'data_management_screen.dart';
 import 'experimental_settings_screen.dart';
 
@@ -89,9 +90,12 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
       ],
 
       // Data Management Section
-      if (_matchesSearch('data management calendar sync import backup')) ...[
+      if (_matchesSearch(
+        'data management calendar sync clock import backup',
+      )) ...[
         _buildSectionHeader(context, 'Data Management'),
         _buildDataManagementTile(),
+        _buildClockSyncTile(),
       ],
 
       // About Section
@@ -231,6 +235,23 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
         ref.read(recentSettingsProvider.notifier).record('data_management');
         Navigator.of(context).push(
           MaterialPageRoute(builder: (context) => const DataManagementScreen()),
+        );
+      },
+    );
+  }
+
+  Widget _buildClockSyncTile() {
+    return ListTile(
+      leading: ScaledIcon(Icons.sync_outlined),
+      title: const Text('Clock Sync'),
+      subtitle: const Text('Mirror todos to your clock server (v5)'),
+      trailing: ScaledIcon(Icons.arrow_forward_ios),
+      onTap: () {
+        ref.read(recentSettingsProvider.notifier).record('clock_sync');
+        Navigator.of(context).push(
+          MaterialPageRoute(
+            builder: (context) => const ClockSyncSettingsScreen(),
+          ),
         );
       },
     );
