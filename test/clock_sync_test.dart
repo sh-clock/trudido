@@ -16,11 +16,11 @@ void main() {
   group('spec §6 row AAD layout', () {
     test('u8(len(id)) || id || u32be(ver) || u32be(ep)', () {
       final aad = rowAad('todo:abc', 1, 2);
-      expect(aad.length, 1 + 9 + 4 + 4);
-      expect(aad[0], 9); // len('todo:abc')
-      expect(utf8.decode(aad.sublist(1, 10)), 'todo:abc');
-      expect(aad.sublist(10, 14), [0, 0, 0, 1]); // ver
-      expect(aad.sublist(14, 18), [0, 0, 0, 2]); // ep
+      expect(aad.length, 1 + 8 + 4 + 4);
+      expect(aad[0], 8); // len('todo:abc')
+      expect(utf8.decode(aad.sublist(1, 9)), 'todo:abc');
+      expect(aad.sublist(9, 13), [0, 0, 0, 1]); // ver
+      expect(aad.sublist(13, 17), [0, 0, 0, 2]); // ep
     });
   });
 
