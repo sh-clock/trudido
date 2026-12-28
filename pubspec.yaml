@@ -76,7 +76,9 @@ dependencies:
   flutter_markdown_plus: ^1.0.7
 
   # Rich text editor (WYSIWYG)
-  flutter_quill: ^11.5.1
+  # Pinned to 11.5.0: 11.5.1+ requires Dart SDK >=3.12, which the CI
+  # Flutter 3.35.7 (Dart 3.9.2) does not ship.
+  flutter_quill: 11.5.0
 
   # Open external URLs (e.g., GitHub link in About screen)
   url_launcher: ^6.1.10
