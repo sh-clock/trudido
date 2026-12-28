@@ -32,7 +32,6 @@ import 'dart:math' show Random;
 import 'dart:typed_data';
 
 import 'package:cryptography/cryptography.dart';
-import 'package:crypto/crypto.dart' as pcrypto;
 import 'package:hashlib/hashlib.dart';
 
 /// Errors raised by the clock crypto layer.
@@ -118,7 +117,7 @@ class ClockInvite {
     'ep': ep,
     if (kdf != null) 'kdf': kdf,
     if (kdfParams != null) 'kdf_params': kdfParams,
-    if (salt != null) 'salt': pcrypto.hexEncode(salt!),
+    if (salt != null) 'salt': _hexEncode(salt!),
     if (wrapped != null) 'wrapped': base64Encode(wrapped!),
     'auth_ui': authUiHex,
     if (aes1 != null) 'aes1': base64Encode(aes1!),
@@ -226,7 +225,7 @@ Future<ClockKeys> unlockClockKeys(ClockInvite invite, {String? password}) async 
   final kData = await deriveSubkey(aes1: aes1, domain: kDomainKData);
   final kC2u = await deriveSubkey(aes1: aes1, domain: kDomainKC2u);
   final authUi = await deriveSubkey(aes1: aes1, domain: kDomainAuthUi);
-  final authUiHex = pcrypto.hexEncode(authUi);
+  final authUiHex = _hexEncode(authUi);
   if (authUiHex != invite.authUiHex) {
     throw const ClockCryptoException(
       'AUTH_UI cross-check failed: invite is corrupt or mistyped',
@@ -426,6 +425,14 @@ Uint8List _randomBytes(int n) {
   return Uint8List.fromList(
     List<int>.generate(n, (_) => rng.nextInt(256)),
   );
+}
+
+String _hexEncode(List<int> bytes) {
+  final sb = StringBuffer();
+  for (final b in bytes) {
+    sb.write(b.toRadixString(16).padLeft(2, '0'));
+  }
+  return sb.toString();
 }
 
 /// Strict lowercase-hex decode of exactly [expectedLen] bytes (§9a R4).

@@ -402,10 +402,10 @@ class V5Radar {
     }).catchError((_) => _reconnect());
   }
 
-  void _handleFrame(dynamic data) {
+  Future<void> _handleFrame(dynamic data) async {
     if (data is! List<int>) return;
     try {
-      final frame = _codec.open(data);
+      final frame = await _codec.open(data);
       final payload = jsonDecode(utf8.decode(frame.payload));
       if (payload is Map<String, dynamic>) {
         onFrame?.call(frame.kind, payload);
