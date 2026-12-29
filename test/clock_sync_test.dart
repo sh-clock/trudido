@@ -7,8 +7,10 @@ import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:trudido/models/todo.dart';
 import 'package:trudido/sync/crypto.dart';
+import 'package:trudido/sync/sync_service.dart';
 import 'package:trudido/sync/todo_sync.dart';
 import 'package:trudido/sync/v5_client.dart';
 
@@ -361,4 +363,203 @@ void main() {
       expect(result.envelope!.ver, 7);
     });
   });
+
+  group('429 paced retry (spec §5/§16)', () {
+    final configJson = jsonEncode({
+      'kdf': 'argon2id',
+      'kdf_params': {'m_kib': 65536, 't': 3, 'p': 1},
+      'salt': '00' * 16,
+      'wrapped': base64Encode(List<int>.filled(60, 1)),
+      'ep': 1,
+      'ver': 1,
+    });
+
+    V5Client clientFor(
+      Future<http.Response> Function(http.Request) handler, {
+      int max429Retries = 5,
+      Duration retry429Budget = const Duration(seconds: 30),
+      required List<Duration> sleeps,
+    }) => V5Client(
+      baseUri: Uri.parse('https://clock.test'),
+      bearerHex: 'ab' * 32,
+      httpClient: MockClient(handler),
+      max429Retries: max429Retries,
+      retry429Budget: retry429Budget,
+      sleep: (d) async => sleeps.add(d),
+    );
+
+    test('429 then success: session pauses, retries, then completes', () async {
+      var configCalls = 0;
+      final sleeps = <Duration>[];
+      final client = clientFor(
+        (req) async {
+          if (req.url.path.endsWith('config')) {
+            configCalls++;
+            if (configCalls == 1) {
+              return http.Response(
+                '{"error":"rate"}',
+                429,
+                headers: {'Retry-After': '1'},
+              );
+            }
+            return http.Response(configJson, 200);
+          }
+          return http.Response('{"rows":[]}', 200);
+        },
+        sleeps: sleeps,
+      );
+      final engine = TodoSyncEngine(
+        client: client,
+        kData: Uint8List(32),
+        keyEpoch: 1,
+      );
+      final state = TodoSyncState();
+      final report = await engine.fullSync(
+        localTasks: [],
+        state: state,
+        store: _NoopStore(),
+      );
+      expect(report.status, TodoSyncStatus.ok);
+      expect(configCalls, 2); // exactly one paced retry, then success
+      expect(sleeps, [const Duration(seconds: 1)]);
+    });
+
+    test('missing Retry-After header defaults to a 1 s pause', () async {
+      var calls = 0;
+      final sleeps = <Duration>[];
+      final client = clientFor(
+        (req) async {
+          calls++;
+          if (calls == 1) {
+            return http.Response('{"error":"rate"}', 429);
+          }
+          return http.Response(configJson, 200);
+        },
+        sleeps: sleeps,
+      );
+      await client.getConfig();
+      expect(calls, 2);
+      expect(sleeps, [const Duration(seconds: 1)]);
+    });
+
+    test('retry cap bounds attempts before the time budget does', () async {
+      var calls = 0;
+      final sleeps = <Duration>[];
+      final client = clientFor(
+        (req) async {
+          calls++;
+          return http.Response(
+            '{"error":"rate"}',
+            429,
+            headers: const {'Retry-After': '1'},
+          );
+        },
+        max429Retries: 2,
+        sleeps: sleeps,
+      );
+      await expectLater(
+        client.getConfig(),
+        throwsA(
+          isA<V5Exception>()
+              .having((e) => e.rateLimited, 'rateLimited', isTrue),
+        ),
+      );
+      expect(calls, 3); // initial attempt + 2 paced retries
+      expect(sleeps.length, 2);
+    });
+
+    test('429 always: budget exhausted -> clean rateLimited status', () async {
+      var calls = 0;
+      final sleeps = <Duration>[];
+      final client = clientFor(
+        (req) async {
+          calls++;
+          return http.Response(
+            '{"error":"rate"}',
+            429,
+            headers: const {'Retry-After': '60'},
+          );
+        },
+        max429Retries: 5,
+        retry429Budget: const Duration(seconds: 5),
+        sleeps: sleeps,
+      );
+      final engine = TodoSyncEngine(
+        client: client,
+        kData: Uint8List(32),
+        keyEpoch: 1,
+      );
+      final state = TodoSyncState();
+      final report = await engine.fullSync(
+        localTasks: [],
+        state: state,
+        store: _NoopStore(),
+      );
+      expect(report.status, TodoSyncStatus.rateLimited);
+      expect(report.isOk, isFalse);
+      // Session state stays consistent: nothing half-applied.
+      expect(state.rows, isEmpty);
+      // The paced pause never outlives the session budget.
+      expect(sleeps, [const Duration(seconds: 5)]);
+      expect(calls, 2); // the second 429 leaves no budget to retry with
+    });
+  });
+
+  group('radar frame routing (spec §10)', () {
+    test('status frames (0x01) are sync nudges only, no event', () {
+      expect(clockEventFromFrame(kWsKindStatus, {'src': 'clock'}), isNull);
+    });
+
+    test('event frames (0x02) carry the clock event name', () {
+      expect(clockEventFromFrame(kWsKindEvent, {'type': 'ring'}), 'ring');
+      expect(
+        clockEventFromFrame(kWsKindEvent, {'ev': 'silenced'}),
+        'silenced',
+      );
+      expect(
+        clockEventFromFrame(kWsKindEvent, {'event': 'snoozed'}),
+        'snoozed',
+      );
+    });
+
+    test('unrecognized event shapes fall back to sync-only', () {
+      expect(clockEventFromFrame(kWsKindEvent, {}), isNull);
+      expect(clockEventFromFrame(kWsKindEvent, {'type': 7}), isNull);
+      expect(clockEventFromFrame(kWsKindEvent, {'other': 'ring'}), isNull);
+    });
+  });
+
+  group('radar lifecycle gating', () {
+    tearDown(() async {
+      await ClockSyncService.instance.stopRadar();
+    });
+
+    test('no host registered: the radar stays down', () async {
+      SharedPreferences.setMockInitialValues({});
+      await ClockSyncService.instance.stopRadar();
+      await ClockSyncService.instance.syncRadarState();
+      expect(ClockSyncService.instance.isRadarRunning, isFalse);
+    });
+
+    test('sync disabled: the radar stays down even with a host', () async {
+      SharedPreferences.setMockInitialValues({}); // enabled flag unset
+      await ClockSyncService.instance.stopRadar();
+      final host = ClockSyncRefs(
+        () => throw StateError('no repository in tests'),
+        () async {},
+      );
+      ClockSyncService.instance.registerRadarHost(host);
+      await ClockSyncService.instance.syncRadarState();
+      expect(ClockSyncService.instance.isRadarRunning, isFalse);
+    });
+  });
+}
+
+/// Do-nothing local store for engine-level session tests.
+class _NoopStore implements TodoSyncLocalStore {
+  @override
+  Future<void> upsertFromCloud(Todo todo) async {}
+
+  @override
+  Future<void> deleteFromCloud(String taskId) async {}
 }

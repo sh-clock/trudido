@@ -488,7 +488,8 @@ class TodoSyncEngine {
         if (e.rateLimited) {
           return TodoSyncReport(
             status: TodoSyncStatus.rateLimited,
-            message: 'Rate limited (429); pacing out. Retry shortly.',
+            message: 'Rate limited (429) even after paced retries; the '
+                'session paused safely. Try again shortly.',
             pulled: pulled,
             pushed: pushed,
             failures: failures,
@@ -599,7 +600,8 @@ class TodoSyncEngine {
     if (e.rateLimited) {
       return TodoSyncReport(
         status: TodoSyncStatus.rateLimited,
-        message: 'Rate limited while $what; retry shortly.',
+        message: 'Rate limited while $what, even after paced retries; '
+            'try again shortly.',
       );
     }
     return TodoSyncReport(

@@ -16,8 +16,9 @@
 
 /// Host service for the optional clock sync: settings persistence
 /// (server URL + enabled flag in SharedPreferences, derived keys in
-/// flutter_secure_storage), invite unlock (§8.6), and sync sessions run
-/// through the task repository choke point.
+/// flutter_secure_storage), invite unlock (§8.6), sync sessions run
+/// through the task repository choke point, and the /ws radar nudge
+/// loop (§10) maintained while the sync is enabled + unlocked.
 ///
 /// The feature is strictly OPT-IN: it does nothing until the user pastes
 /// an invite in Settings > Clock Sync and enables the switch.
@@ -77,7 +78,20 @@ class ClockSyncService {
   DateTime? _lastAutoAt;
   TodoSyncReport? _lastReport;
 
+  V5Radar? _radar;
+  ClockSyncRefs? _radarHost;
+  String _radarUrl = '';
+  Future<void>? _radarSyncInFlight;
+
+  /// UI hook for clock event frames (spec §10 kind 0x02: ring/silenced/
+  /// snoozed). The host app wires this to its snackbar/notification path;
+  /// while null, events are only logged (the sync nudge always fires).
+  void Function(String event)? onClockEvent;
+
   TodoSyncReport? get lastReport => _lastReport;
+
+  /// Whether the /ws radar is currently being maintained.
+  bool get isRadarRunning => _radar != null;
 
   Future<SharedPreferences> _prefs() => SharedPreferences.getInstance();
 
@@ -284,6 +298,86 @@ class ClockSyncService {
       unawaited(maybeAutoSync(refs));
     });
   }
+
+  // ---- /ws radar (spec §10) ----
+
+  /// Registers the app-lifetime host (the lifecycle observer's Ref) used
+  /// by radar-triggered syncs, then matches the radar to the current
+  /// enabled + unlocked state. Without a registered host the radar stays
+  /// down — a settings-screen WidgetRef would go stale, so only the
+  /// observer may supply refs.
+  void registerRadarHost(ClockSyncRefs refs) {
+    _radarHost = refs;
+    unawaited(syncRadarState());
+  }
+
+  /// Starts/stops the /ws radar to match the current state: maintained
+  /// while sync is enabled AND an invite is unlocked (connect on unlock,
+  /// 30->600 s reconnect backoff inside [V5Radar]), down otherwise. Safe
+  /// to call from anywhere (app start, resume, settings toggles); no-op
+  /// while already running against the same server URL. Concurrent calls
+  /// are serialized onto the in-flight sync.
+  Future<void> syncRadarState() {
+    final inFlight = _radarSyncInFlight;
+    if (inFlight != null) return inFlight;
+    return _radarSyncInFlight = _syncRadarState().whenComplete(
+      () => _radarSyncInFlight = null,
+    );
+  }
+
+  Future<void> _syncRadarState() async {
+    final host = _radarHost;
+    if (host == null || !await isEnabled()) {
+      await stopRadar();
+      return;
+    }
+    final keys = await _loadKeys();
+    final url = (await getServerUrl()).trim();
+    if (keys == null || url.isEmpty) {
+      await stopRadar(); // locked or unconfigured
+      return;
+    }
+    if (_radar != null && url == _radarUrl) return; // already running
+    await stopRadar();
+    _radar = V5Radar(
+      baseUri: Uri.parse(url),
+      bearerHex: keys.authUiHex,
+      kC2u: keys.kC2u,
+      onConnected: () => unawaited(maybeAutoSync(host)),
+      onFrame: (kind, payload) => _handleRadarFrame(kind, payload),
+    );
+    _radarUrl = url;
+    unawaited(_radar!.start());
+  }
+
+  /// Stops the /ws radar (sync disabled, locked, or app teardown).
+  Future<void> stopRadar() async {
+    _radarUrl = '';
+    final radar = _radar;
+    _radar = null;
+    radar?.stop();
+  }
+
+  /// Inbound authenticated radar frame: every frame is a "sync now"
+  /// nudge (spec §10 — the radar is never a source of truth); status
+  /// frames end there, event frames (ring/silenced/snoozed) additionally
+  /// go to the [onClockEvent] hook.
+  void _handleRadarFrame(int kind, Map<String, dynamic> payload) {
+    final host = _radarHost;
+    if (host != null) {
+      // maybeAutoSync is throttled to one auto session per minute, so a
+      // chatty radar cannot hammer the server.
+      unawaited(maybeAutoSync(host));
+    }
+    final event = clockEventFromFrame(kind, payload);
+    if (event == null) return;
+    final hook = onClockEvent;
+    if (hook != null) {
+      hook(event);
+    } else {
+      debugPrint('[ClockSync] clock event: $event');
+    }
+  }
 }
 
 /// Applies cloud-won (LWW) rows to Hive. The v5 payload carries only
@@ -328,8 +422,13 @@ class _RepositorySyncStore implements TodoSyncLocalStore {
 
   @override
   Future<void> deleteFromCloud(String taskId) async {
-    // Server-side deletion (§9a R2): move to the recycle bin so the user
-    // can still recover it locally.
+    // Server-side deletion (§9a R2 — another device's delete or a §13
+    // roll-off): goes to the recycle bin, NOT a hard delete. This is
+    // intentional and matches what a local delete does —
+    // StorageService.deleteTodo only sets isDeleted/deletedAt, so the
+    // task stays recoverable in the app's recycle bin until it is
+    // restored or the bin's retention purge runs (permanentlyDeleteTodo
+    // is the separate, explicit hard delete).
     await StorageService.deleteTodo(taskId);
   }
 }

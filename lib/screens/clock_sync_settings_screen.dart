@@ -68,6 +68,9 @@ class _ClockSyncSettingsScreenState
 
   Future<void> _toggleEnabled(bool value) async {
     await ClockSyncService.instance.setEnabled(value);
+    // Match the /ws radar (§10) to the new state: maintained while
+    // enabled + unlocked, down otherwise.
+    await ClockSyncService.instance.syncRadarState();
     if (!mounted) return;
     setState(() => _enabled = value);
   }
@@ -88,6 +91,8 @@ class _ClockSyncSettingsScreenState
       if (error.isEmpty) {
         _inviteController.clear();
         _passwordController.clear();
+        // Fresh unlock: bring the /ws radar up (if sync is enabled).
+        await ClockSyncService.instance.syncRadarState();
       }
     } on ClockCryptoException catch (e) {
       if (mounted) setState(() => _status = e.message);

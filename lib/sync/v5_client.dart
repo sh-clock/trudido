@@ -45,7 +45,9 @@ class V5Exception implements Exception {
   /// 400 {"error":"stale_epoch"} (spec §9): caller must refetch /config.
   final bool staleEpoch;
 
-  /// 429 {"error":"rate"} with Retry-After (spec §16): backoff, not failure.
+  /// 429 {"error":"rate"} with Retry-After (spec §16): the client paces
+  /// retries internally (see [V5Client]); seeing this exception means the
+  /// per-session retry budget was already exhausted.
   final bool rateLimited;
 
   const V5Exception(
@@ -125,31 +127,83 @@ class V5PutResult {
       envelope = null;
 }
 
+/// /ws frame kinds (spec §10): 0x01 status (presence/state change),
+/// 0x02 event (ring/silenced/snoozed).
+const int kWsKindStatus = 0x01;
+const int kWsKindEvent = 0x02;
+
 /// REST client for the clock server (spec §8.2, §9).
 class V5Client {
   final Uri baseUri;
   final String bearerHex;
   final http.Client _http;
   final Duration _requestTimeout;
+  final int _max429Retries;
+  final Duration _retry429Budget;
+  final Future<void> Function(Duration) _sleep;
 
   V5Client({
     required Uri baseUri,
     required this.bearerHex,
     http.Client? httpClient,
     Duration requestTimeout = const Duration(seconds: 20),
+    int max429Retries = 5,
+    Duration retry429Budget = const Duration(seconds: 30),
+    Future<void> Function(Duration delay)? sleep,
   }) : baseUri = baseUri,
        _http = httpClient ?? http.Client(),
-       _requestTimeout = requestTimeout;
+       _requestTimeout = requestTimeout,
+       _max429Retries = max429Retries,
+       _retry429Budget = retry429Budget,
+       _sleep = sleep ?? Future.delayed;
 
   Map<String, String> get _headers => {
     'Authorization': 'Bearer $bearerHex',
     'Accept': 'application/json',
   };
 
+  /// Sends one request applying the §5/§16 paced-retry policy for 429:
+  /// read Retry-After (default 1 s), PAUSE the session for that delay
+  /// (this await — the caller never sees the intermediate 429), then
+  /// re-send the same request. The budget is bounded per client, i.e. per
+  /// sync session (5 retries / 30 s total by default, whichever hits
+  /// first); once exhausted the 429 surfaces as a rateLimited
+  /// [V5Exception] for the engine to report as a session status.
+  Future<http.Response> _send(Future<http.Response> Function() run) async {
+    var retries = 0;
+    var waitedMs = 0;
+    while (true) {
+      final resp = await run().timeout(_requestTimeout);
+      if (resp.statusCode != 429) return resp;
+      final remainingMs = _retry429Budget.inMilliseconds - waitedMs;
+      if (retries >= _max429Retries || remainingMs <= 0) {
+        throw const V5Exception(
+          'rate limited: paced-retry budget exhausted',
+          rateLimited: true,
+        );
+      }
+      var delayMs = _retryAfterMs(resp);
+      if (delayMs > remainingMs) delayMs = remainingMs; // stay in budget
+      waitedMs += delayMs;
+      retries++;
+      await _sleep(Duration(milliseconds: delayMs));
+    }
+  }
+
+  /// Retry-After (§16) in ms — seconds form only, default 1 s. HTTP-date
+  /// or garbage values fall back to the default (a conservative pace).
+  int _retryAfterMs(http.Response resp) {
+    String? raw;
+    resp.headers.forEach((k, v) {
+      if (k.toLowerCase() == 'retry-after') raw = v;
+    });
+    final seconds = raw == null ? null : int.tryParse(raw!.trim());
+    if (seconds != null && seconds >= 0) return seconds * 1000;
+    return 1000;
+  }
+
   Future<Map<String, dynamic>> _getJson(Uri uri) async {
-    final resp = await _http.get(uri, headers: _headers).timeout(
-      _requestTimeout,
-    );
+    final resp = await _send(() => _http.get(uri, headers: _headers));
     return _decode(resp);
   }
 
@@ -272,18 +326,18 @@ class V5Client {
     final uri = baseUri.resolve(
       'rows/${Uri.encodeComponent(envelope.id)}',
     );
-    final resp = await _http
-        .put(
-          uri,
-          headers: {..._headers, 'Content-Type': 'application/json'},
-          body: jsonEncode({
-            'ver': envelope.ver,
-            'ep': envelope.ep,
-            'nonce': base64Encode(envelope.nonce),
-            'ct': base64Encode(envelope.ct),
-          }),
-        )
-        .timeout(_requestTimeout);
+    final resp = await _send(
+      () => _http.put(
+        uri,
+        headers: {..._headers, 'Content-Type': 'application/json'},
+        body: jsonEncode({
+          'ver': envelope.ver,
+          'ep': envelope.ep,
+          'nonce': base64Encode(envelope.nonce),
+          'ct': base64Encode(envelope.ct),
+        }),
+      ),
+    );
     final json = _decode(resp);
     if (!json.containsKey('ct')) {
       // 200 + {"id":..., "ver":maxver, "deleted":true} (rebase, row absent).
@@ -311,9 +365,7 @@ class V5Client {
     final uri = baseUri
         .resolve('rows/${Uri.encodeComponent(id)}')
         .replace(queryParameters: {'ver': '$ver'});
-    final resp = await _http.delete(uri, headers: _headers).timeout(
-      _requestTimeout,
-    );
+    final resp = await _send(() => _http.delete(uri, headers: _headers));
     final json = _decode(resp);
     if (json.isEmpty || !json.containsKey('ct')) return null;
     return V5Envelope(
@@ -421,7 +473,10 @@ class V5Radar {
   Future<void> sendStatus(Map<String, dynamic> status) async {
     final channel = _channel;
     if (channel == null) return;
-    final frame = await _codec.build(0x01, utf8.encode(jsonEncode(status)));
+    final frame = await _codec.build(
+      kWsKindStatus,
+      utf8.encode(jsonEncode(status)),
+    );
     channel.sink.add(frame);
   }
 
@@ -454,6 +509,21 @@ class V5Radar {
   }
 
   static final math.Random _rng = math.Random.secure();
+}
+
+/// Extracts the clock event name ('ring'/'silenced'/'snoozed'/…) from an
+/// authenticated radar frame (§10 kind 0x02). Status frames (presence or
+/// state change) and unrecognized payload shapes return null — the caller
+/// then treats the frame purely as a "sync now" nudge. Tolerant by
+/// design: the radar is never a source of truth, so unknown shapes must
+/// not break the nudge path.
+String? clockEventFromFrame(int kind, Map<String, dynamic> payload) {
+  if (kind != kWsKindEvent) return null;
+  for (final key in const ['type', 'ev', 'event']) {
+    final value = payload[key];
+    if (value is String && value.isNotEmpty) return value;
+  }
+  return null;
 }
 
 /// Frame codec shared by radar instances (§10 layout, §6 keys).

@@ -14,8 +14,11 @@
 // You should have received a copy of the GNU General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
-import 'package:flutter/widgets.dart';
+import 'dart:async';
+
+import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'navigation_service.dart';
 import 'notification_action_sync.dart';
 import 'widget_service.dart';
 import '../providers/app_providers.dart';
@@ -38,8 +41,12 @@ class LifecycleSyncObserver with WidgetsBindingObserver {
       _processToggleIds(ids);
     });
 
-    // Clock sync (optional, off by default): pull on start, push on change.
+    // Clock sync (optional, off by default): pull on start, push on
+    // change, and keep the /ws radar nudge loop (§10) maintained while
+    // the sync is enabled + unlocked.
     ClockSyncService.instance.maybeAutoSync(ClockSyncRefs.fromRef(ref));
+    ClockSyncService.instance.onClockEvent = _showClockEvent;
+    ClockSyncService.instance.registerRadarHost(ClockSyncRefs.fromRef(ref));
     _syncSub = ref.listen(tasksProvider, (previous, next) {
       ClockSyncService.instance.onLocalTasksChanged(
         ClockSyncRefs.fromRef(ref),
@@ -49,7 +56,29 @@ class LifecycleSyncObserver with WidgetsBindingObserver {
 
   void dispose() {
     _syncSub?.close();
+    ClockSyncService.instance.onClockEvent = null;
+    unawaited(ClockSyncService.instance.stopRadar());
     WidgetsBinding.instance.removeObserver(this);
+  }
+
+  /// Surfaces clock event frames (§10: ring/silenced/snoozed). Ring gets
+  /// a snackbar through the global navigator key — the same cheap path
+  /// the app uses for other in-app prompts. Silenced/snoozed only log:
+  /// the throttled sync the frame triggers already refreshes the task
+  /// list, and full alarm-notification plumbing is out of scope here.
+  void _showClockEvent(String event) {
+    if (event != 'ring') {
+      debugPrint('[LifecycleSyncObserver] clock event: $event');
+      return;
+    }
+    final ctx = NavigationService.navigatorKey.currentContext;
+    if (ctx == null) {
+      debugPrint('[LifecycleSyncObserver] ring event (no UI context yet)');
+      return;
+    }
+    ScaffoldMessenger.of(
+      ctx,
+    ).showSnackBar(const SnackBar(content: Text('Clock alarm is ringing')));
   }
 
   Future<void> _initWidgetService() async {
@@ -92,6 +121,7 @@ class LifecycleSyncObserver with WidgetsBindingObserver {
       _processPendingWidgetToggles();
       _updateWidgetData();
       ClockSyncService.instance.maybeAutoSync(ClockSyncRefs.fromRef(ref));
+      unawaited(ClockSyncService.instance.syncRadarState());
     }
   }
 }
