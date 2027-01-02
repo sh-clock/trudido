@@ -88,6 +88,20 @@ class V5ManifestEntry {
   const V5ManifestEntry({required this.id, required this.ver, required this.ep});
 }
 
+/// GET /rows manifest result (spec §9): the parsed live set plus the
+/// number of malformed entries that were skipped (§9a R4: typed checks;
+/// one bad entry must never kill the whole sync session — skipping keeps
+/// the rest of the live set visible). The skip count is surfaced in the
+/// sync report like the JS client's "(+N bad)".
+class V5Manifest {
+  final List<V5ManifestEntry> rows;
+
+  /// Malformed manifest entries skipped (not maps, or id/ver/ep of the
+  /// wrong type). Not a failure: the remaining rows are still synced.
+  final int skippedBad;
+  const V5Manifest(this.rows, {this.skippedBad = 0});
+}
+
 /// Full row envelope (spec §6).
 class V5Envelope {
   final String id;
@@ -213,7 +227,14 @@ class V5Client {
       case 200:
         final body = resp.body.trim();
         if (body.isEmpty) return const {};
-        final dynamic decoded = jsonDecode(body);
+        final dynamic decoded;
+        try {
+          decoded = jsonDecode(body);
+        } on FormatException {
+          // A garbage 200 body must surface as V5Exception (typed handling),
+          // never as an uncaught FormatException past all handlers.
+          throw const V5Exception('response is not valid JSON');
+        }
         if (decoded is Map<String, dynamic>) return decoded;
         throw const V5Exception('expected a JSON object');
       case 400:
@@ -283,22 +304,32 @@ class V5Client {
   }
 
   /// GET /rows — the manifest, which is the live set (spec §9, §9a R2).
-  Future<List<V5ManifestEntry>> getRowsManifest() async {
+  ///
+  /// Malformed entries are skipped and counted (§9a R4: typed checks, no
+  /// unchecked casts), never session-fatal.
+  Future<V5Manifest> getRowsManifest() async {
     final json = await _getJson(baseUri.resolve('rows'));
     final rows = json['rows'];
     if (rows is! List) {
       throw const V5Exception('manifest: expected {"rows":[...]}');
     }
-    return rows.map((dynamic e) {
+    final out = <V5ManifestEntry>[];
+    var bad = 0;
+    for (final dynamic e in rows) {
       if (e is! Map<String, dynamic>) {
-        throw const V5Exception('manifest: bad entry');
+        bad++;
+        continue;
       }
-      return V5ManifestEntry(
-        id: e['id'] as String,
-        ver: e['ver'] as int,
-        ep: e['ep'] as int,
-      );
-    }).toList();
+      final id = e['id'];
+      final ver = e['ver'];
+      final ep = e['ep'];
+      if (id is! String || ver is! int || ep is! int) {
+        bad++;
+        continue;
+      }
+      out.add(V5ManifestEntry(id: id, ver: ver, ep: ep));
+    }
+    return V5Manifest(out, skippedBad: bad);
   }
 
   /// GET /rows/{id} (spec §9). Returns null on authenticated 404.
@@ -307,13 +338,7 @@ class V5Client {
       final json = await _getJson(
         baseUri.resolve('rows/${Uri.encodeComponent(id)}'),
       );
-      return V5Envelope(
-        id: json['id'] as String,
-        ver: json['ver'] as int,
-        ep: json['ep'] as int,
-        nonce: _b64Bytes(json['nonce'], 12, 'row nonce'),
-        ct: _b64Bytes(json['ct'], -1, 'row ct'),
-      );
+      return _parseEnvelope(json, 'row $id');
     } on V5Exception catch (e) {
       if (e.message == 'not_found') return null;
       rethrow;
@@ -322,6 +347,13 @@ class V5Client {
 
   /// PUT /rows/{id} (spec §9, AUTH_UI only). The returned [V5PutResult]
   /// distinguishes accept from the silent rebase (live vs deleted).
+  ///
+  /// S52 parity with the JS reference writeRow — byte-exact equal-ver
+  /// disambiguation: the 200 body means "stored" IFF it echoes the
+  /// submitted envelope verbatim (ver AND nonce AND ct). Equal ver with
+  /// a different nonce/ct is another writer's envelope that won this ver
+  /// — a rebase, never an accept (a length-only check used to record the
+  /// wrong row as accepted, permanently diverging local state).
   Future<V5PutResult> putRow(V5Envelope envelope) async {
     final uri = baseUri.resolve(
       'rows/${Uri.encodeComponent(envelope.id)}',
@@ -339,42 +371,48 @@ class V5Client {
       ),
     );
     final json = _decode(resp);
-    if (!json.containsKey('ct')) {
-      // 200 + {"id":..., "ver":maxver, "deleted":true} (rebase, row absent).
-      return V5PutResult.rebaseDeleted(json['ver'] as int);
+    if (json['deleted'] == true) {
+      // 200 + {"id":..., "ver":maxver, "deleted":true} (rebase, row absent):
+      // ver is the surviving maxver floor.
+      final floor = json['ver'];
+      if (floor is! int) {
+        throw V5Exception(
+          'PUT ${envelope.id}: deleted floor without int ver',
+        );
+      }
+      return V5PutResult.rebaseDeleted(floor);
     }
-    final stored = V5Envelope(
-      id: json['id'] as String,
-      ver: json['ver'] as int,
-      ep: json['ep'] as int,
-      nonce: _b64Bytes(json['nonce'], 12, 'row nonce'),
-      ct: _b64Bytes(json['ct'], -1, 'row ct'),
-    );
+    final stored = _parseEnvelope(json, 'PUT ${envelope.id}');
     if (stored.ver == envelope.ver &&
-        stored.ct.length == envelope.ct.length) {
+        _bytesEqual(stored.nonce, envelope.nonce) &&
+        _bytesEqual(stored.ct, envelope.ct)) {
       // The server echoes our own envelope on accept.
       return V5PutResult.accepted(stored);
     }
+    // Anything else at 200 — a higher ver, or the SAME ver carrying a
+    // DIFFERENT envelope — is a live-row rebase: the server row wins
+    // (LWW via ver).
     return V5PutResult.rebaseLive(stored);
   }
 
   /// DELETE /rows/{id}?ver=N (spec §9, ver REQUIRED — writer's last-seen).
   /// Idempotent; on ver mismatch the current envelope is returned for a
   /// re-read/re-decide/re-delete cycle.
+  ///
+  /// S52 parity with the JS reference deleteRow: the only legal 200
+  /// bodies are {} (deleted-ok) or a full envelope
+  /// {id,ver,ep,nonce,ct[,deleted:true]} (rebase/floor info). Anything
+  /// else — arrays, error objects, string vers, missing fields — throws
+  /// so the caller keeps its local state instead of recording a phantom
+  /// delete (which would resurrect the row next session).
   Future<V5Envelope?> deleteRow(String id, int ver) async {
     final uri = baseUri
         .resolve('rows/${Uri.encodeComponent(id)}')
         .replace(queryParameters: {'ver': '$ver'});
     final resp = await _send(() => _http.delete(uri, headers: _headers));
     final json = _decode(resp);
-    if (json.isEmpty || !json.containsKey('ct')) return null;
-    return V5Envelope(
-      id: json['id'] as String,
-      ver: json['ver'] as int,
-      ep: json['ep'] as int,
-      nonce: _b64Bytes(json['nonce'], 12, 'row nonce'),
-      ct: _b64Bytes(json['ct'], -1, 'row ct'),
-    );
+    if (json.isEmpty) return null; // 200 {} — deleted-ok (idempotent, §9)
+    return _parseEnvelope(json, 'DELETE $id'); // rebase/floor info
   }
 
   void close() => _http.close();
@@ -559,11 +597,44 @@ List<int> _hexBytes(dynamic hex, int expectedLen, String what) {
   return out;
 }
 
+/// Parses a full row envelope out of a 200 body (spec §6/§9). Typed
+/// checks only (§9a R4): a malformed body is a [V5Exception], never an
+/// unchecked-cast TypeError escaping past all typed handling.
+V5Envelope _parseEnvelope(Map<String, dynamic> json, String what) {
+  final id = json['id'];
+  final ver = json['ver'];
+  final ep = json['ep'];
+  if (id is! String) throw V5Exception('$what: bad id');
+  if (ver is! int) throw V5Exception('$what: bad ver');
+  if (ep is! int) throw V5Exception('$what: bad ep');
+  return V5Envelope(
+    id: id,
+    ver: ver,
+    ep: ep,
+    nonce: _b64Bytes(json['nonce'], 12, '$what nonce'),
+    ct: _b64Bytes(json['ct'], -1, '$what ct'),
+  );
+}
+
+/// Byte-exact comparison (List.== is identity in Dart).
+bool _bytesEqual(List<int> a, List<int> b) {
+  if (a.length != b.length) return false;
+  for (var i = 0; i < a.length; i++) {
+    if (a[i] != b[i]) return false;
+  }
+  return true;
+}
+
 List<int> _b64Bytes(dynamic b64, int expectedLen, String what) {
   if (b64 is! String) {
     throw V5Exception('$what: expected base64');
   }
-  final bytes = base64Decode(b64);
+  final List<int> bytes;
+  try {
+    bytes = base64Decode(b64);
+  } on FormatException {
+    throw V5Exception('$what: invalid base64');
+  }
   if (expectedLen >= 0 && bytes.length != expectedLen) {
     throw V5Exception('$what: expected $expectedLen bytes');
   }

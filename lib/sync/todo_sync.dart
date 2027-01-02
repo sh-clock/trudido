@@ -222,6 +222,10 @@ class TodoSyncReport {
   final int deletedLocal; // server deletions applied locally (R2)
   final int skippedInvalidId;
   final int overCap;
+
+  /// Malformed manifest entries skipped (not session-fatal; surfaced like
+  /// the JS client's "(+N bad)").
+  final int badManifestEntries;
   final int failures;
 
   const TodoSyncReport({
@@ -235,6 +239,7 @@ class TodoSyncReport {
     this.deletedLocal = 0,
     this.skippedInvalidId = 0,
     this.overCap = 0,
+    this.badManifestEntries = 0,
     this.failures = 0,
   });
 
@@ -245,7 +250,8 @@ class TodoSyncReport {
   String toString() =>
       'TodoSyncReport($status: pulled=$pulled pushed=$pushed '
       'rebased=$rebased rolledOff=$rolledOff deletedRemote=$deletedRemote '
-      'deletedLocal=$deletedLocal overCap=$overCap failures=$failures) '
+      'deletedLocal=$deletedLocal overCap=$overCap '
+      'badManifest=$badManifestEntries failures=$failures) '
       '${message.isEmpty ? '' : message}';
 }
 
@@ -300,13 +306,17 @@ class TodoSyncEngine {
       );
     }
 
-    final List<V5ManifestEntry> manifest;
+    final V5Manifest manifest;
     try {
       manifest = await client.getRowsManifest();
     } on V5Exception catch (e) {
       return _sessionError(e, 'fetching manifest');
     }
-    final todoManifest = manifest
+
+    /// §9a R4: malformed manifest entries were already skipped (and
+    /// counted) by the client — one bad entry is not session-fatal.
+    final badManifestEntries = manifest.skippedBad;
+    final todoManifest = manifest.rows
         .where((e) => e.id.startsWith(kTodoRowPrefix))
         .toList();
     final liveIds = todoManifest.map((e) => e.id).toSet();
@@ -476,6 +486,7 @@ class TodoSyncEngine {
             deletedLocal: deletedLocal,
             skippedInvalidId: skippedInvalidId,
             overCap: overCap,
+            badManifestEntries: badManifestEntries,
             failures: failures,
           );
         }
@@ -561,6 +572,7 @@ class TodoSyncEngine {
       deletedLocal: deletedLocal,
       skippedInvalidId: skippedInvalidId,
       overCap: overCap,
+      badManifestEntries: badManifestEntries,
       failures: failures,
     );
   }

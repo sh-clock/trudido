@@ -290,9 +290,10 @@ void main() {
         ),
       );
       final manifest = await client.getRowsManifest();
-      expect(manifest.length, 2);
-      expect(manifest.first.id, 'todo:a');
-      expect(manifest.first.ver, 3);
+      expect(manifest.rows.length, 2);
+      expect(manifest.rows.first.id, 'todo:a');
+      expect(manifest.rows.first.ver, 3);
+      expect(manifest.skippedBad, 0);
     });
 
     test('PUT accept: server echoes our envelope (§9)', () async {
@@ -361,6 +362,184 @@ void main() {
       final result = await client.putRow(env);
       expect(result.accepted, isFalse);
       expect(result.envelope!.ver, 7);
+    });
+  });
+
+  group('PUT equal-ver disambiguation (S52 parity)', () {
+    V5Client clientFor(http.Response response) => V5Client(
+      baseUri: Uri.parse('https://clock.test'),
+      bearerHex: 'ab' * 32,
+      httpClient: MockClient((_) async => response),
+    );
+
+    final env = V5Envelope(
+      id: 'todo:x',
+      ver: 2,
+      ep: 1,
+      nonce: List<int>.filled(12, 7),
+      ct: List<int>.filled(48, 9),
+    );
+
+    test('identical echo (ver+nonce+ct) at equal ver is stored', () async {
+      final client = clientFor(
+        http.Response(
+          jsonEncode({
+            'id': env.id,
+            'ver': env.ver,
+            'ep': env.ep,
+            'nonce': base64Encode(env.nonce),
+            'ct': base64Encode(env.ct),
+          }),
+          200,
+        ),
+      );
+      final result = await client.putRow(env);
+      expect(result.accepted, isTrue);
+      expect(result.envelope!.ver, env.ver);
+    });
+
+    test('equal ver with same-length but different ct is a rebase, not an accept', () async {
+      // The old length-only heuristic recorded this as accepted (silent
+      // permanent divergence); the byte-exact rule must classify it as a
+      // rebase: another writer won this ver.
+      final otherCt = List<int>.filled(48, 1); // same length, different bytes
+      final otherNonce = List<int>.filled(12, 3);
+      final client = clientFor(
+        http.Response(
+          jsonEncode({
+            'id': env.id,
+            'ver': env.ver, // SAME ver as submitted
+            'ep': env.ep,
+            'nonce': base64Encode(otherNonce),
+            'ct': base64Encode(otherCt),
+          }),
+          200,
+        ),
+      );
+      final result = await client.putRow(env);
+      expect(result.accepted, isFalse);
+      expect(result.deletedVer, isNull);
+      expect(result.envelope, isNotNull);
+      expect(result.envelope!.ver, env.ver);
+      expect(result.envelope!.ct, otherCt); // the server row wins (LWW)
+    });
+
+    test('equal ver with same ct but different nonce is a rebase too', () async {
+      final otherNonce = List<int>.filled(12, 3);
+      final client = clientFor(
+        http.Response(
+          jsonEncode({
+            'id': env.id,
+            'ver': env.ver,
+            'ep': env.ep,
+            'nonce': base64Encode(otherNonce),
+            'ct': base64Encode(env.ct), // identical ct…
+          }),
+          200,
+        ),
+      );
+      final result = await client.putRow(env);
+      expect(result.accepted, isFalse);
+      expect(result.envelope!.nonce, otherNonce);
+    });
+
+    test('200 with an unrecognized body throws (never a cast error)', () async {
+      for (final body in [
+        '{}', // empty object: not a legal PUT 200 body
+        '{"error":"boom"}', // error object at 200
+        '{"id":"todo:x","ver":"5","ep":1,"nonce":"AAAAAAAAAAAAAAAA","ct":"AA=="}', // string ver
+        '{"id":"todo:x","ver":"5","deleted":true}', // deleted floor, string ver
+        '{"id":"todo:x","ver":5,"ep":1,"nonce":"!!!","ct":"AA=="}', // invalid base64
+      ]) {
+        final client = clientFor(http.Response(body, 200));
+        await expectLater(
+          client.putRow(env),
+          throwsA(isA<V5Exception>()),
+        );
+      }
+    });
+  });
+
+  group('DELETE response hardening (S52 parity)', () {
+    V5Client clientFor(http.Response response) => V5Client(
+      baseUri: Uri.parse('https://clock.test'),
+      bearerHex: 'ab' * 32,
+      httpClient: MockClient((_) async => response),
+    );
+
+    test('200 {} reports deleted-ok', () async {
+      final client = clientFor(http.Response('{}', 200));
+      expect(await client.deleteRow('todo:x', 3), isNull);
+    });
+
+    test('200 envelope (optionally deleted-flagged) returns rebase/floor info', () async {
+      final body = jsonEncode({
+        'id': 'todo:x',
+        'ver': 9,
+        'ep': 1,
+        'nonce': base64Encode(List<int>.filled(12, 1)),
+        'ct': base64Encode(List<int>.filled(30, 2)),
+        'deleted': true,
+      });
+      final current = await clientFor(http.Response(body, 200)).deleteRow(
+        'todo:x',
+        3,
+      );
+      expect(current, isNotNull);
+      expect(current!.ver, 9);
+    });
+
+    test('200 garbage throws — never a phantom delete', () async {
+      for (final body in [
+        '{"ver":"9"}', // string ver
+        '{"error":"boom"}', // error object
+        '{"id":"todo:x","ver":9}', // missing ep/nonce/ct
+        '[1,2]', // array
+        'garbage', // not even JSON
+      ]) {
+        final client = clientFor(http.Response(body, 200));
+        await expectLater(
+          client.deleteRow('todo:x', 3),
+          throwsA(isA<V5Exception>()),
+        );
+      }
+    });
+  });
+
+  group('manifest hardening (§9a R4: one bad entry is not session-fatal)', () {
+    V5Client clientFor(http.Response response) => V5Client(
+      baseUri: Uri.parse('https://clock.test'),
+      bearerHex: 'ab' * 32,
+      httpClient: MockClient((_) async => response),
+    );
+
+    test('bad entries are skipped and counted, good rows survive', () async {
+      final client = clientFor(
+        http.Response(
+          jsonEncode({
+            'rows': [
+              {'id': 'todo:a', 'ver': 3, 'ep': 1}, // good
+              42, // not a map
+              {'id': 7, 'ver': 1, 'ep': 1}, // id not a string
+              {'id': 'todo:b', 'ver': '3', 'ep': 1}, // ver not an int
+              {'id': 'todo:c', 'ver': 1}, // ep missing
+            ],
+          }),
+          200,
+        ),
+      );
+      final manifest = await client.getRowsManifest();
+      expect(manifest.rows.length, 1);
+      expect(manifest.rows.single.id, 'todo:a');
+      expect(manifest.skippedBad, 4);
+    });
+
+    test('non-array rows is still a hard error', () async {
+      final client = clientFor(http.Response('{"rows":{}}', 200));
+      expect(
+        () => client.getRowsManifest(),
+        throwsA(isA<V5Exception>()),
+      );
     });
   });
 
@@ -505,6 +684,257 @@ void main() {
     });
   });
 
+  group('engine session hardening (S52 parity)', () {
+    const uuid = 'c1a0f4e8-9b3d-4c2a-8e1f-2b3c4d5e6f70';
+    final rowId = 'todo:$uuid';
+    final kData = Uint8List.fromList(List<int>.generate(32, (i) => i + 1));
+    final configJson = jsonEncode({
+      'kdf': 'argon2id',
+      'kdf_params': {'m_kib': 65536, 't': 3, 'p': 1},
+      'salt': '00' * 16,
+      'wrapped': base64Encode(List<int>.filled(60, 1)),
+      'ep': 1,
+      'ver': 1,
+    });
+    final manifestJson = jsonEncode({
+      'rows': [
+        {'id': rowId, 'ver': 4, 'ep': 1},
+      ],
+    });
+
+    V5Client clientFor(
+      Future<http.Response> Function(http.Request) handler,
+    ) => V5Client(
+      baseUri: Uri.parse('https://clock.test'),
+      bearerHex: 'ab' * 32,
+      httpClient: MockClient(handler),
+    );
+
+    test('equal-ver-stored: identical echo accepted, no re-fetch', () async {
+      var rowGets = 0;
+      var puts = 0;
+      final task = Todo(id: uuid, text: 'mine');
+      final basePayload = jsonEncode({
+        'text': 'base',
+        'done': false,
+        'done_at': null,
+        'pri': 3,
+      });
+      final client = clientFor((req) async {
+        if (req.url.path.endsWith('config')) {
+          return http.Response(configJson, 200);
+        }
+        if (req.url.path == '/rows') {
+          return http.Response(manifestJson, 200);
+        }
+        if (req.method == 'PUT') {
+          puts++;
+          // Verbatim echo of our submitted envelope (accept).
+          final body = jsonDecode(req.body) as Map<String, dynamic>;
+          return http.Response(
+            jsonEncode({
+              'id': rowId,
+              'ver': body['ver'],
+              'ep': body['ep'],
+              'nonce': body['nonce'],
+              'ct': body['ct'],
+            }),
+            200,
+          );
+        }
+        rowGets++;
+        return http.Response('{}', 200);
+      });
+      final engine = TodoSyncEngine(
+        client: client,
+        kData: kData,
+        keyEpoch: 1,
+      );
+      final state = TodoSyncState();
+      state.rows[rowId] = TodoRowSyncState(ver: 4, payload: basePayload);
+      final report = await engine.fullSync(
+        localTasks: [task],
+        state: state,
+        store: _RecordingStore(),
+      );
+      expect(report.status, TodoSyncStatus.ok);
+      expect(report.pushed, 1);
+      expect(report.rebased, 0);
+      expect(report.failures, 0);
+      expect(puts, 1);
+      expect(rowGets, 0); // stored: the engine must not re-fetch
+      expect(state.rows[rowId]!.ver, 5);
+      expect(state.rows[rowId]!.payload, canonicalPayload(task));
+    });
+
+    test('equal-ver rebase-live: same ver, different ct -> server row wins, no corruption', () async {
+      var puts = 0;
+      final task = Todo(id: uuid, text: 'mine');
+      final basePayload = jsonEncode({
+        'text': 'base',
+        'done': false,
+        'done_at': null,
+        'pri': 3,
+      });
+      final otherPayload = {
+        'text': 'other writer',
+        'done': false,
+        'done_at': null,
+        'pri': 3,
+      };
+      final sealedOther = await sealRowPayload(
+        kData: kData,
+        id: rowId,
+        ver: 5,
+        ep: 1,
+        payload: utf8.encode(jsonEncode(otherPayload)),
+      );
+      final client = clientFor((req) async {
+        if (req.url.path.endsWith('config')) {
+          return http.Response(configJson, 200);
+        }
+        if (req.url.path == '/rows') {
+          return http.Response(manifestJson, 200);
+        }
+        if (req.method == 'PUT') {
+          puts++;
+          // Same ver we submitted, but a DIFFERENT envelope: another
+          // writer won this ver — a rebase, never an accept.
+          return http.Response(
+            jsonEncode({
+              'id': rowId,
+              'ver': 5,
+              'ep': 1,
+              'nonce': base64Encode(sealedOther.nonce),
+              'ct': base64Encode(sealedOther.ct),
+            }),
+            200,
+          );
+        }
+        return http.Response('{}', 200);
+      });
+      final engine = TodoSyncEngine(
+        client: client,
+        kData: kData,
+        keyEpoch: 1,
+      );
+      final state = TodoSyncState();
+      state.rows[rowId] = TodoRowSyncState(ver: 4, payload: basePayload);
+      final store = _RecordingStore();
+      final report = await engine.fullSync(
+        localTasks: [task],
+        state: state,
+        store: store,
+      );
+      expect(report.status, TodoSyncStatus.ok);
+      expect(report.pushed, 0);
+      expect(report.rebased, 1);
+      expect(report.failures, 0);
+      expect(puts, 1); // no flip-flop re-send
+      // The server row won (LWW via ver): adopted verbatim, no corruption.
+      expect(store.upserts.single.text, 'other writer');
+      expect(state.rows[rowId]!.ver, 5);
+      expect(jsonDecode(state.rows[rowId]!.payload), otherPayload);
+    });
+
+    test('one bad manifest entry is skipped and surfaced, not session-fatal', () async {
+      final payload = {
+        'text': 'from cloud',
+        'done': false,
+        'done_at': null,
+        'pri': 3,
+      };
+      final sealed = await sealRowPayload(
+        kData: kData,
+        id: rowId,
+        ver: 3,
+        ep: 1,
+        payload: utf8.encode(jsonEncode(payload)),
+      );
+      final client = clientFor((req) async {
+        if (req.url.path.endsWith('config')) {
+          return http.Response(configJson, 200);
+        }
+        if (req.url.path == '/rows') {
+          return http.Response(
+            jsonEncode({
+              'rows': [
+                {'id': rowId, 'ver': 3, 'ep': 1}, // good
+                {'id': 7, 'ver': 1, 'ep': 1}, // malformed: id not a string
+              ],
+            }),
+            200,
+          );
+        }
+        return http.Response(
+          jsonEncode({
+            'id': rowId,
+            'ver': 3,
+            'ep': 1,
+            'nonce': base64Encode(sealed.nonce),
+            'ct': base64Encode(sealed.ct),
+          }),
+          200,
+        );
+      });
+      final engine = TodoSyncEngine(
+        client: client,
+        kData: kData,
+        keyEpoch: 1,
+      );
+      final state = TodoSyncState();
+      final store = _RecordingStore();
+      final report = await engine.fullSync(
+        localTasks: [Todo(id: uuid, text: 'from cloud')],
+        state: state,
+        store: store,
+      );
+      expect(report.status, TodoSyncStatus.ok);
+      expect(report.failures, 0);
+      expect(report.pulled, 1);
+      expect(report.badManifestEntries, 1); // surfaced like "(+N bad)"
+      expect(state.rows[rowId]!.ver, 3);
+      expect(store.upserts.single.text, 'from cloud');
+    });
+
+    test('DELETE garbage 200 is an error: local state kept, no phantom delete', () async {
+      final client = clientFor((req) async {
+        if (req.url.path.endsWith('config')) {
+          return http.Response(configJson, 200);
+        }
+        if (req.url.path == '/rows') {
+          return http.Response(manifestJson, 200);
+        }
+        if (req.method == 'DELETE') {
+          return http.Response('{"ver":"9"}', 200); // garbage body
+        }
+        return http.Response('{}', 200);
+      });
+      final engine = TodoSyncEngine(
+        client: client,
+        kData: kData,
+        keyEpoch: 1,
+      );
+      final state = TodoSyncState();
+      state.rows[rowId] = TodoRowSyncState(
+        ver: 4,
+        payload: '{"text":"gone","done":true,"done_at":1,"pri":3}',
+      );
+      final report = await engine.fullSync(
+        localTasks: [], // task deleted locally -> propagate via DELETE
+        state: state,
+        store: _RecordingStore(),
+      );
+      expect(report.status, TodoSyncStatus.okWithErrors);
+      expect(report.failures, 1);
+      expect(report.message, contains('DELETE'));
+      // The row must NOT be treated as deleted (it would resurrect next
+      // session): local state and floor are kept.
+      expect(state.rows.containsKey(rowId), isTrue);
+      expect(state.rows[rowId]!.ver, 4);
+    });
+  });
+
   group('radar frame routing (spec §10)', () {
     test('status frames (0x01) are sync nudges only, no event', () {
       expect(clockEventFromFrame(kWsKindStatus, {'src': 'clock'}), isNull);
@@ -562,4 +992,16 @@ class _NoopStore implements TodoSyncLocalStore {
 
   @override
   Future<void> deleteFromCloud(String taskId) async {}
+}
+
+/// Records cloud-won mutations for engine-level assertions.
+class _RecordingStore implements TodoSyncLocalStore {
+  final List<Todo> upserts = [];
+  final List<String> deletions = [];
+
+  @override
+  Future<void> upsertFromCloud(Todo todo) async => upserts.add(todo);
+
+  @override
+  Future<void> deleteFromCloud(String taskId) async => deletions.add(taskId);
 }
