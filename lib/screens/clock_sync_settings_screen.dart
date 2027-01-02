@@ -135,9 +135,6 @@ class _ClockSyncSettingsScreenState
         children: [
           SwitchListTile(
             title: const Text('Enable clock sync'),
-            subtitle: const Text(
-              'Off by default. Mirrors todos to your clock server.',
-            ),
             value: _enabled,
             onChanged: _busy ? null : _toggleEnabled,
           ),
@@ -156,7 +153,7 @@ class _ClockSyncSettingsScreenState
           TextField(
             controller: _inviteController,
             decoration: const InputDecoration(
-              labelText: 'Invite (paste from your clock CLI)',
+              labelText: 'Invite (from CLI)',
               border: OutlineInputBorder(),
             ),
             maxLines: 4,
@@ -167,9 +164,7 @@ class _ClockSyncSettingsScreenState
             controller: _passwordController,
             decoration: const InputDecoration(
               labelText: 'Password (password invites only)',
-              helperText:
-                  'At least 40 characters. Leave empty for passwordless '
-                  'invites.',
+              helperText: 'At least 40 characters.',
               border: OutlineInputBorder(),
             ),
             obscureText: true,
